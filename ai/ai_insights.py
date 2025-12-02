@@ -448,20 +448,76 @@ print("generate_insights CALLED — cache NOT bypassed")
 
 def generate_insights(input_obj: Dict[str, Any], model: str = "gpt-4o-mini") -> Dict[str, Any]:
     if OPENAI_AVAILABLE and OPENAI_API_KEY:
-        PROMPT_SUMMARY = """
-You are an AI assistant for a payments treasury system.
-Input: a JSON object with KPI timeseries and recent abnormal transfers.
-Task: Produce:
-1) A concise summary paragraph (2-3 sentences).
-2) List of anomalies with severity (LOW/MEDIUM/HIGH).
-3) Suggested rebalancing moves (structured: asset_from, asset_to, amount, rationale).
-Output must be JSON with keys: summary, anomalies, recommendations.
-Here is the input:
+        # Extract key metrics for context
+        metrics = input_obj.get("metrics", {})
+        trends = metrics.get("trends", {})
+        anomalies_data = metrics.get("anomalies", {})
+        route_analytics = metrics.get("route_analytics", {})
+
+        ENHANCED_PROMPT = """You are an expert AI assistant for a stablecoin payment routing and treasury optimization system.
+
+## Context
+You're analyzing transaction data from an enterprise stablecoin routing system that optimizes payment paths across multiple venues (exchanges, DeFi protocols, and custodial services).
+
+## Input Data Summary
+- Total Transactions: {total_transactions}
+- Total Volume: ${total_volume:,.2f}
+- Average Cost: {avg_cost_bps:.2f} BPS
+- Success Rate: {success_rate:.1f}%
+- Cost Trend: {cost_trend_direction} ({cost_trend_change:+.1f}%)
+- Settlement Time Trend: {time_trend_direction}
+- Detected Anomalies: {anomaly_count} cost anomalies, {time_anomaly_count} time anomalies
+
+## Your Task
+Analyze this data and provide actionable treasury intelligence in JSON format with these keys:
+
+1. **summary** (string): A concise 3-4 sentence executive summary highlighting:
+   - Overall system performance
+   - Key trends (cost, time, volume)
+   - Critical issues requiring attention
+   - Strategic recommendations
+
+2. **anomalies** (array): List of detected anomalies with structure:
+   [{{
+     "severity": "LOW|MEDIUM|HIGH",
+     "type": "cost|latency|volume|route_failure",
+     "description": "Clear description of the anomaly",
+     "affected_transactions": number,
+     "recommended_action": "Specific action to take"
+   }}]
+
+3. **recommendations** (array): Strategic recommendations with structure:
+   [{{
+     "priority": "HIGH|MEDIUM|LOW",
+     "category": "cost_optimization|route_selection|risk_mitigation|liquidity_management",
+     "action": "Specific action description",
+     "expected_impact": "Quantified expected improvement",
+     "implementation": "How to implement this"
+   }}]
+
+## Full Data
 {input_json}
-"""
-        prompt = PROMPT_SUMMARY.format(input_json=json.dumps(input_obj))
+
+Respond ONLY with valid JSON. Be specific, quantitative, and actionable."""
+
+        prompt = ENHANCED_PROMPT.format(
+            total_transactions=metrics.get("total_transactions", 0),
+            total_volume=metrics.get("total_volume", 0.0),
+            avg_cost_bps=metrics.get("avg_cost_bps", 0.0),
+            success_rate=metrics.get("success_rate", 0.0),
+            cost_trend_direction=trends.get("cost", {}).get("direction", "unknown"),
+            cost_trend_change=trends.get("cost", {}).get("recent_change_pct", 0.0),
+            time_trend_direction=trends.get("settlement_time", {}).get("direction", "unknown"),
+            anomaly_count=anomalies_data.get("total_cost_anomalies", 0),
+            time_anomaly_count=anomalies_data.get("total_time_anomalies", 0),
+            input_json=json.dumps(input_obj, indent=2)
+        )
+
         messages = [
-            {"role": "system", "content": "You are an assistant that outputs JSON with keys: summary, anomalies, recommendations."},
+            {
+                "role": "system",
+                "content": "You are an expert treasury analyst and stablecoin routing specialist. You provide data-driven insights for optimizing payment routes, managing liquidity, and reducing transaction costs. Always respond with valid JSON containing: summary, anomalies, and recommendations."
+            },
             {"role": "user", "content": prompt}
         ]
 
@@ -470,24 +526,36 @@ Here is the input:
             resp = client.chat.completions.create(
                 model=model,
                 messages=messages,
-                temperature=0.0,
-                max_tokens=600
+                temperature=0.2,  # Lower temperature for more consistent outputs
+                max_tokens=1000,  # Increased for richer insights
+                response_format={"type": "json_object"} if model.startswith("gpt-4") else None
             )
-            text = resp.choices[0].message["content"].strip()
+            text = resp.choices[0].message.content.strip()
             try:
-                return json.loads(text)
-            except Exception:
+                parsed = json.loads(text)
+                # Ensure required keys exist
+                if not all(k in parsed for k in ["summary", "anomalies", "recommendations"]):
+                    raise ValueError("Missing required keys in AI response")
+                return parsed
+            except Exception as parse_error:
+                # Try to extract JSON from response
                 import re
                 m = re.search(r"(\{[\s\S]*\})", text)
                 if m:
                     try:
-                        return json.loads(m.group(1))
+                        parsed = json.loads(m.group(1))
+                        if all(k in parsed for k in ["summary", "anomalies", "recommendations"]):
+                            return parsed
                     except Exception:
                         pass
+                # Fallback with error context
+                print(f"Failed to parse AI response: {parse_error}")
                 return {"summary": text, "anomalies": [], "recommendations": []}
         except Exception as e:
+            print(f"OpenAI API error: {type(e).__name__} - {str(e)}")
             base = _heuristic_generate_insights_obj(input_obj)
-            base["summary"] = f"[AI error: {type(e).__name__}] {str(e)}\n\n" + base["summary"]
+            base["summary"] = f"[AI service temporarily unavailable - using heuristic analysis]\n\n" + base["summary"]
+            base["ai_error"] = {"type": type(e).__name__, "message": str(e)}
             return base
     else:
         return _heuristic_generate_insights_obj(input_obj)

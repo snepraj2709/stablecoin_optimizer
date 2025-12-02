@@ -271,13 +271,86 @@ class ComplianceAgent:
             timestamp=datetime.now().isoformat()
         )
     
+    def calculate_risk_score(
+        self,
+        checks: List[ComplianceCheck],
+        amount: float,
+        transaction_history: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Calculate numerical risk score based on multiple factors.
+
+        Args:
+            checks: List of compliance checks
+            amount: Transaction amount
+            transaction_history: Optional dict with user's transaction history
+
+        Returns:
+            Dict with risk score, level, and contributing factors
+        """
+        risk_score = 0.0
+        risk_factors = []
+
+        # Base score from compliance checks
+        for check in checks:
+            if not check.passed:
+                if check.risk_level == 'high':
+                    risk_score += 30
+                    risk_factors.append(f"{check.check_type} failed (HIGH)")
+                elif check.risk_level == 'medium':
+                    risk_score += 15
+                    risk_factors.append(f"{check.check_type} flagged (MEDIUM)")
+            elif check.risk_level == 'medium':
+                risk_score += 5
+                risk_factors.append(f"{check.check_type} passed with flags")
+
+        # Amount-based risk
+        if amount > 100000:
+            risk_score += 10
+            risk_factors.append("High value transaction (>$100k)")
+        elif amount > 50000:
+            risk_score += 5
+            risk_factors.append("Medium-high value transaction (>$50k)")
+
+        # Transaction history factors (if available)
+        if transaction_history:
+            velocity = transaction_history.get('daily_transaction_count', 0)
+            if velocity > 10:
+                risk_score += 8
+                risk_factors.append(f"High transaction velocity ({velocity} txs/day)")
+
+            avg_amount = transaction_history.get('avg_transaction_amount', 0)
+            if avg_amount > 0 and amount > avg_amount * 3:
+                risk_score += 12
+                risk_factors.append(f"Transaction 3x above user average")
+
+        # Normalize to 0-100 scale
+        risk_score = min(risk_score, 100)
+
+        # Determine risk level
+        if risk_score >= 70:
+            risk_level = "CRITICAL"
+        elif risk_score >= 50:
+            risk_level = "HIGH"
+        elif risk_score >= 30:
+            risk_level = "MEDIUM"
+        else:
+            risk_level = "LOW"
+
+        return {
+            "risk_score": float(risk_score),
+            "risk_level": risk_level,
+            "contributing_factors": risk_factors,
+            "requires_manual_review": risk_score >= 50
+        }
+
     async def _get_risk_analysis(
         self,
         checks: List[ComplianceCheck],
         amount: float
     ) -> str:
-        """Use LLM to provide risk analysis"""
-        
+        """Use LLM to provide risk analysis with enhanced prompting"""
+
         checks_summary = [
             {
                 'type': c.check_type,
@@ -287,42 +360,70 @@ class ComplianceAgent:
             }
             for c in checks
         ]
-        
-        prompt = f"""Analyze these compliance checks for a ${amount:,.0f} transaction:
 
+        # Calculate numerical risk score
+        risk_metrics = self.calculate_risk_score(checks, amount)
+
+        enhanced_prompt = f"""You are an expert compliance and AML analyst. Analyze this transaction:
+
+## Transaction Details
+- Amount: ${amount:,.0f}
+- Risk Score: {risk_metrics['risk_score']:.0f}/100 ({risk_metrics['risk_level']})
+
+## Compliance Checks
 {json.dumps(checks_summary, indent=2)}
 
-Provide a brief risk assessment (2-3 sentences) and any recommendations."""
+## Risk Factors Identified
+{chr(10).join('- ' + f for f in risk_metrics['contributing_factors'])}
+
+Provide:
+1. A concise risk assessment (2-3 sentences)
+2. Specific recommended actions
+3. Any additional due diligence requirements
+
+Be specific and actionable."""
 
         try:
-            response = await openai.ChatCompletion.acreate(
-                model="gpt-3.5-turbo",
+            # Use modern OpenAI client pattern
+            from openai import OpenAI
+            client = OpenAI(api_key=self.api_key)
+
+            response = client.chat.completions.create(
+                model="gpt-4o-mini",  # Updated model
                 messages=[
                     {
                         "role": "system",
-                        "content": "You are a compliance and AML expert."
+                        "content": "You are a compliance and AML expert specializing in stablecoin transactions, KYC/AML regulations, and risk assessment. Provide clear, actionable compliance guidance."
                     },
-                    {"role": "user", "content": prompt}
+                    {"role": "user", "content": enhanced_prompt}
                 ],
                 temperature=0.3,
-                max_tokens=150
+                max_tokens=250
             )
-            
-            return response.choices[0].message.content.strip()
-            
+
+            ai_analysis = response.choices[0].message.content.strip()
+
+            # Combine AI analysis with risk score
+            return f"Risk Score: {risk_metrics['risk_score']:.0f}/100 ({risk_metrics['risk_level']})\n\n{ai_analysis}"
+
         except Exception as e:
             print(f"[COMPLIANCE_AGENT] LLM analysis failed: {e}")
-            
-            # Fallback analysis
-            high_risk_count = sum(1 for c in checks if c.risk_level == 'high')
-            if high_risk_count > 0:
-                return "High risk factors detected. Manual review required."
-            
-            medium_risk_count = sum(1 for c in checks if c.risk_level == 'medium')
-            if medium_risk_count > 1:
-                return "Moderate risk. Enhanced due diligence recommended."
-            
-            return "Low risk transaction. Standard processing approved."
+
+            # Enhanced fallback analysis using risk score
+            risk_score = risk_metrics['risk_score']
+            risk_level = risk_metrics['risk_level']
+
+            if risk_level == "CRITICAL":
+                return f"Risk Score: {risk_score:.0f}/100 (CRITICAL). Multiple high-risk factors detected. BLOCK transaction and escalate to compliance team immediately."
+
+            elif risk_level == "HIGH":
+                return f"Risk Score: {risk_score:.0f}/100 (HIGH). Significant risk factors present. Manual review and enhanced due diligence required before processing."
+
+            elif risk_level == "MEDIUM":
+                return f"Risk Score: {risk_score:.0f}/100 (MEDIUM). Some risk indicators present. Standard enhanced monitoring recommended."
+
+            else:
+                return f"Risk Score: {risk_score:.0f}/100 (LOW). Transaction appears compliant. Standard processing approved."
     
     async def generate_compliance_report(
         self,
